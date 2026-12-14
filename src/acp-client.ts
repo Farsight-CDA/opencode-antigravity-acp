@@ -908,7 +908,9 @@ export class AcpProcess {
       cwd: params.cwd,
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
     }
-    return this.request("session/resume", payload, 20_000)
+    // Resuming reloads the whole stored conversation, which can take long for a large one on a cold start. A
+    // timed-out resume isn't replaced by a new conversation, so a short limit would fail every turn.
+    return this.request("session/resume", payload, 120_000)
   }
 
   setModel(sessionId: string, modelId: string): Promise<any> {
@@ -951,7 +953,8 @@ export class AcpProcess {
       payload._meta = { apiKey: params.apiKey }
     }
     try {
-      return await this.request("authenticate", payload, 10_000)
+      // agy also starts its backend and may refresh the login token while authenticating.
+      return await this.request("authenticate", payload, 60_000)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       if (/Method not found|Unsupported client method|-32601/.test(msg)) return undefined
