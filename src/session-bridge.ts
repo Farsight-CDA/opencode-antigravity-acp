@@ -69,18 +69,26 @@ class StaleAcpStartError extends Error {
   }
 }
 
+// OpenCode tools that agy has its own version of, so the Code Mode relay doesn't offer them twice.
 const NATIVE_SHADOWED_TOOLS = new Set([
   "read",
   "write",
   "edit",
   "multiedit",
   "apply_patch",
+  "patch",
   "bash",
   "shell",
   "grep",
   "glob",
   "ls",
   "list",
+  // agy has search_web and read_url_content.
+  "websearch",
+  "webfetch",
+  // agy loads skills itself. OpenCode's skill tool doesn't name any skills: OpenCode lists them in its system
+  // prompt, which this plugin never sends to agy, so the relayed tool would be a tool without its list.
+  "skill",
   // agy's own ask_question is bridged to this tool, so don't offer it twice.
   OPENCODE_QUESTION_TOOL,
 ])

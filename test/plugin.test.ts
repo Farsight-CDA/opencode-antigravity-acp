@@ -2151,6 +2151,33 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     ).toBe(false)
   })
 
+  test("Code Mode relay skips OpenCode tools that agy has natively", async () => {
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir")
+    await bridge.setCodeMode("sess-shadow", true)
+    const tool = { description: "d", input: { type: "object" } }
+    bridge.updateContextSnapshot("sess-shadow", {
+      systemText: "",
+      agent: "build",
+      tools: {
+        read: tool,
+        edit: tool,
+        write: tool,
+        patch: tool,
+        shell: tool,
+        grep: tool,
+        glob: tool,
+        webfetch: tool,
+        websearch: tool,
+        skill: tool,
+        question: tool,
+        execute: tool,
+        subagent: tool,
+      },
+    } as any)
+    const snap = (bridge as any).sessions.get("sess-shadow").contextSnapshot
+    expect(snap.mcpDescriptors.map((d: any) => d.name).sort()).toEqual(["execute", "subagent"])
+  })
+
   test("finding 10: context snapshot rebuilds when descriptions or schemas change", async () => {
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir")
     await bridge.setCodeMode("sess-sig", true)
