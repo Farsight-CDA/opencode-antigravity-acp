@@ -182,7 +182,7 @@ Set these in the environment of the process that loads the plugin.
 bun install
 bun run typecheck
 bun test
-bun run build
+bun run build:gui
 ```
 
 ## Contributing & Security
