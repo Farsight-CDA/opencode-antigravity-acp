@@ -146,6 +146,7 @@ export interface AcpSessionUpdate {
   readonly locations?: unknown
   readonly used?: number
   readonly size?: number
+  readonly _meta?: { readonly antigravity?: { readonly turnUsage?: AcpPromptResult["usage"] } }
   readonly [key: string]: unknown
 }
 
