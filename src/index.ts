@@ -36,7 +36,9 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
     status: "active",
     enabled: true,
     limit: {
-      context: 1048576,
+      // Unknown to OpenCode: agy manages the window of the persistent ACP session.
+      // A finite limit makes OpenCode send speculative summaries as ordinary turns.
+      context: 0,
       output: 65536,
     },
   }))
@@ -138,6 +140,33 @@ export default Plugin.define({
       yield* ctx.session.hook("compaction", sanitizeOtherModels)
       yield* ctx.session.hook("generate", sanitizeOtherModels)
       yield* ctx.session.hook("title", sanitizeOtherModels)
+
+      yield* ctx.session.hook(
+        "compaction",
+        (input) =>
+          Effect.gen(function* () {
+            if (input.result !== undefined) return
+            // The hook itself has no reason. A manual request has a persisted running
+            // marker; speculative summaries have none. Never guess from prompt text.
+            const manual = yield* ctx.session.context({ sessionID: input.sessionID }).pipe(
+              Effect.map((messages) => {
+                const marker = messages.findLast((m) => m.type === "compaction")
+                return marker?.status === "running" && marker.reason === "manual"
+              }),
+              Effect.catch(() => Effect.succeed(false)),
+            )
+            const summary = manual
+              ? yield* Effect.promise((signal) => bridge.compactSession(input.sessionID, signal))
+              : "Antigravity manages its own conversation context."
+
+            // A model-specific window lets other providers recover the original transcript.
+            // Keep the latest exchange intact, including attachments and pending tool results.
+            const lastUser = input.messages.findLastIndex((m) => m.role === "user")
+            const messages = input.messages.slice(Math.max(0, lastUser))
+            input.result = { summary, native: { messages } }
+          }),
+        { providerID: ACP_PROVIDER_ID as any },
+      )
 
       // Pass exact sessionID, request kind, and selected variant into LanguageModelV3.doStream via headers
       yield* ctx.session.hook(

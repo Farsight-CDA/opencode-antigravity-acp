@@ -260,6 +260,11 @@ describe("SessionBridgeManager native ACP tool results", () => {
         ["execute", false, args],
       ])
       expect(first.at(-1)?.finishReason?.unified).toBe("tool-calls")
+      // A manual /compact cannot wait on a tool result that OpenCode has yet to deliver.
+      expect(await bridge.compactSession("generic-relay", new AbortController().signal)).toContain("busy")
+      await expect(lm.doStream({
+        prompt: [user], headers: { ...headers, "x-opencode-request-kind": "compaction" },
+      } as any)).rejects.toThrow("auxiliary")
       const next = await readAllParts((await lm.doStream({
         prompt: [user, { role: "tool", content: [{ type: "tool-result", toolCallId: calls[0].toolCallId,
           toolName: "execute", output: { type: "text", value: "2" } }] }], headers,
@@ -3452,14 +3457,142 @@ describe("Antigravity questions via OpenCode's question tool", () => {
   })
 })
 
+describe("Antigravity-managed compaction and isolated generation", () => {
+  const sessionID = "ses-aux"
+  const headers = { "x-opencode-session-id": sessionID }
+  const prompt = [{ role: "user", content: [{ type: "text", text: "hello" }] }]
+  const signal = new AbortController().signal
+
+  function fixture(stored?: string) {
+    const calls: Array<[string, string]> = []
+    const closed: string[] = []
+    const disposed: string[] = []
+    const connections: AcpMcpServerHttp[][] = []
+    const ctx = makeMockCtx({ [`antigravity-acp:session:${sessionID}`]: stored })
+    const state = {
+      supported: true,
+      compact: async () => ({ stopReason: "end_turn" }),
+      primary: async () => ({ stopReason: "end_turn" }),
+    }
+    let count = 0
+    const bridge = new SessionBridgeManager(ctx, ctx.location.directory, undefined, {
+      createProc: ({ onUpdate }) => {
+        const id = `acp-${++count}`
+        return {
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async ({ mcpServers }: any) => {
+            connections.push(mcpServers)
+            return { sessionId: id }
+          },
+          resumeSession: async ({ sessionId }: any) => {
+            expect(sessionId).toBe(stored)
+            return {}
+          },
+          supportsCompact: async () => state.supported,
+          setModel: async () => {},
+          setMode: async () => {},
+          prompt: async (sid: string, blocks: any[]) => {
+            const text = blocks.at(-1).text
+            calls.push([sid, text])
+            if (text === "/compact") return state.compact()
+            if (sid === "acp-1") return state.primary()
+            onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "generated" } })
+            return { stopReason: "end_turn" }
+          },
+          closeSession: async (sid: string) => { closed.push(sid) },
+          notifyCancel: () => {},
+          dispose: async () => { disposed.push(id) },
+        } as any
+      },
+    })
+    const model = bridge.createLanguageModel("gemini-4-neon")
+    const send = async () => readAllParts((await model.doStream({ prompt, headers } as any)).stream)
+    return { bridge, model, state, send, calls, connections, closed, disposed }
+  }
+
+  test("manual compaction serializes with the next turn and preserves the primary session", async () => {
+    const { bridge, state, send, calls } = fixture()
+    let release!: () => void
+    state.compact = () => new Promise((resolve) => { release = () => resolve({ stopReason: "end_turn" }) })
+    try {
+      await send()
+      const compact = bridge.compactSession(sessionID, signal)
+      await waitFor(() => calls.length === 2)
+      const following = send()
+      expect(bridge.getState(sessionID).busy).toBe(true)
+      release()
+      expect(await compact).toContain("Sent /compact")
+      await following
+      expect(calls).toEqual([["acp-1", "hello"], ["acp-1", "/compact"], ["acp-1", "hello"]])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a cold manual request resumes only a saved session, without creating an empty replacement", async () => {
+    const { bridge, calls, connections, disposed } = fixture("saved")
+    try {
+      await bridge.compactSession(sessionID, signal)
+      expect(calls).toEqual([["saved", "/compact"]])
+      expect(connections).toEqual([])
+      expect(disposed).toEqual(["acp-1"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("unsupported and failed manual requests do not send a summary prompt or replace the session", async () => {
+    const { bridge, state, calls, send } = fixture()
+    try {
+      await send()
+      state.supported = false
+      expect(await bridge.compactSession(sessionID, signal)).toContain("did not advertise")
+      state.supported = true
+      state.compact = async () => { throw new Error("command failed") }
+      expect(await bridge.compactSession(sessionID, signal)).toContain("command failed")
+      await send()
+      expect(calls).toEqual([["acp-1", "hello"], ["acp-1", "/compact"], ["acp-1", "hello"]])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("generate runs without relay access while the original ACP stream stays active", async () => {
+    const { bridge, model, state, send, connections, calls, closed, disposed } = fixture()
+    let release!: () => void
+    state.primary = () => new Promise((resolve) => { release = () => resolve({ stopReason: "end_turn" }) })
+    try {
+      const primary = send()
+      await waitFor(() => calls.length > 0)
+      const result = await model.doGenerate({
+        headers: { ...headers, "x-opencode-request-kind": "generate" },
+        prompt: [{ role: "user", content: [{ type: "text", text: "helper" }] }],
+      } as any)
+      expect(result.content).toEqual([{ type: "text", text: "generated" }])
+      expect(calls).toEqual([["acp-1", "hello"], ["acp-2", "helper"]])
+      expect(connections[1]).toEqual([])
+      expect(closed).toEqual(["acp-2"])
+      expect(disposed).toEqual(["acp-2"])
+      expect(bridge.getState(sessionID)).toMatchObject({ busy: true, acpSessionId: "acp-1" })
+      release()
+      expect((await primary).at(-1).finishReason.raw).toBe("end_turn")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+})
+
 describe("Auxiliary session hooks, native titles, parameterized data: URIs", () => {
   type Reg = { name: string; fn: (input: any) => any; opts?: any }
 
-  async function withPluginHooks(body: (regs: Reg[]) => Promise<void>) {
+  async function withPluginHooks(body: (regs: Reg[]) => Promise<void>, history: unknown[] = []) {
     const regs: Reg[] = []
     const ctx: any = {
       ...makeMockCtx(),
       session: {
+        context: () => Effect.succeed(history),
         get: () => Effect.succeed({ location: { directory: "/tmp/acp-test-dir" } }),
         update: () => Effect.void,
         hook: (name: string, fn: any, opts?: any) => (regs.push({ name, fn, opts }), Effect.void),
@@ -3511,6 +3644,25 @@ describe("Auxiliary session hooks, native titles, parameterized data: URIs", () 
       })
     })
   }
+
+  test("compaction: precomputation and automatic checkpoints preserve pending input without calling agy", async () => {
+    const history: unknown[] = []
+    await withPluginHooks(async (regs) => {
+      const hook = regs.find((r) => r.name === "compaction" && r.opts?.providerID === ACP_PROVIDER_ID)!
+      const latest = { role: "user", content: [{ type: "text", text: "new" }, { type: "media", media: {} }] }
+      const messages = [{ role: "user", content: [{ type: "text", text: "old" }] }, acpTurn(), latest]
+      const run = async () => {
+        const input: any = { sessionID: "ses-checkpoint", messages }
+        await Effect.runPromise(hook.fn(input))
+        return input.result
+      }
+      expect((await run()).native.messages).toEqual([latest])
+      history.push({ type: "compaction", reason: "auto", status: "running" })
+      expect((await run()).summary).toContain("manages its own")
+      history.push({ type: "compaction", reason: "manual", status: "running" })
+      expect((await run()).summary).toContain("No saved")
+    }, history)
+  })
 
   test("title: skip ACP inference without claiming the session title", async () => {
     await withPluginHooks(async (regs) => {

@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process"
+import { EventEmitter, once } from "node:events"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -510,6 +511,8 @@ export function buildAgySpawnOptions(
 }
 
 export class AcpProcess {
+  private readonly commandsChanged = new EventEmitter()
+  private readonly compactSupport = new Map<string, boolean>()
   private proc: ChildProcessWithoutNullStreams
   private nextId = 1
   private pending = new Map<number, PendingRpc>()
@@ -726,6 +729,11 @@ export class AcpProcess {
     // Notification
     if (msg.method === "session/update" && msg.params?.update) {
       const sid = String(msg.params.sessionId ?? "")
+      const update = msg.params.update
+      if (update.sessionUpdate === "available_commands_update" && Array.isArray(update.availableCommands)) {
+        this.compactSupport.set(sid, update.availableCommands.some((cmd: { name?: string }) => cmd?.name === "compact"))
+        this.commandsChanged.emit(`commands:${sid}`)
+      }
       this.options.onUpdate?.(sid, msg.params.update as AcpSessionUpdate)
     }
   }
@@ -1002,7 +1010,16 @@ export class AcpProcess {
     })
   }
 
+  async supportsCompact(sessionId: string): Promise<boolean> {
+    // On resume, command discovery can arrive just after the RPC response.
+    if (!this.compactSupport.has(sessionId)) {
+      await once(this.commandsChanged, `commands:${sessionId}`, { signal: AbortSignal.timeout(2000) }).catch(() => {})
+    }
+    return this.compactSupport.get(sessionId) === true
+  }
+
   closeSession(sessionId: string): Promise<any> {
+    this.compactSupport.delete(sessionId)
     return this.request("session/close", { sessionId }, 5_000).catch(() => undefined)
   }
 

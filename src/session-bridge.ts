@@ -182,6 +182,8 @@ interface BridgeSession {
   titleUpdating?: boolean
   contextSnapshot?: SessionContextSnapshot
   activeTurn?: ActiveTurn
+  compacting?: Promise<string>
+  compactReply?: string
   startLock?: Promise<void>
   /** Bumped by resetSession to invalidate in-flight ensureAcpSession starts. */
   startGeneration: number
@@ -804,7 +806,7 @@ export class SessionBridgeManager {
     if (this.isCircuitOpen()) return this.getState(sessionID ?? "")
     if (sessionID && sessionID.length > 0) {
       const s = this.getOrCreateSession(sessionID)
-      if (!s.proc && !s.startLock) {
+      if (!s.proc && !s.startLock && !s.compacting) {
         // Pre-warm in the background; a real turn joins via startLock or reuses the install.
         // No retry on stale: if a reset invalidates this warm, it stays torn
         // down (the foreground turn re-warms on demand) instead of eagerly
@@ -941,12 +943,104 @@ export class SessionBridgeManager {
       starting: Boolean(s?.startLock),
       acpSessionId: s?.acpSessionId ?? null,
       connected: Boolean(s?.proc && !s.proc.isClosed && s.acpSessionId),
-      busy: Boolean(s?.activeTurn),
+      busy: Boolean(s?.activeTurn || s?.compacting),
       modelCount: this.catalog.length,
       relayedToolCount: s?.contextSnapshot?.mcpDescriptors.length ?? 0,
       lastError: s?.lastError ?? null,
       cooldownUntil: this.activeCooldownForSession(s)?.until ?? null,
     }
+  }
+
+  // Auxiliary work never gets a relay, automatic permission grants, or a persistent
+  // OpenCode mapping. Track its process so plugin unload also stops in-flight work.
+  private async withTemporaryProcess<T>(
+    cwd: string,
+    signal: AbortSignal | undefined,
+    onUpdate: NonNullable<AcpProcessOptions["onUpdate"]>,
+    run: (proc: AcpProcess) => Promise<T>,
+  ): Promise<T> {
+    signal?.throwIfAborted()
+    if (this.disposed) throw new PluginDisposedError()
+    const proc = this.createProcFn({
+      cwd,
+      dangerouslySkipPermissions: false,
+      onUpdate,
+      onPermissionRequest: async () => ({ outcome: "cancelled" }),
+    })
+    this.activeProcs.add(proc)
+    const abort = () => proc.killImmediate()
+    signal?.addEventListener("abort", abort, { once: true })
+    try {
+      await proc.initialize()
+      await proc.authenticate()
+      signal?.throwIfAborted()
+      return await run(proc)
+    } finally {
+      signal?.removeEventListener("abort", abort)
+      this.activeProcs.delete(proc)
+      await proc.dispose().catch(() => {})
+    }
+  }
+
+  async compactSession(sessionID: string, signal: AbortSignal): Promise<string> {
+    const s = this.getOrCreateSession(sessionID)
+    if (s.compacting) return s.compacting
+    // A parked MCP call needs the next OpenCode step to settle. Waiting here
+    // would deadlock it; interrupting it would lose the pending tool result.
+    if (s.activeTurn || s.foregroundCount || s.settlingPrompt || s.startLock || s.resetLock) {
+      return "Antigravity is busy. Retry /compact after the turn finishes."
+    }
+    this.untrackWarmedIdle(sessionID)
+    s.compacting = this.compactIdleSession(s, signal).catch((error) =>
+      `Antigravity /compact failed: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    this.notifyChanged(sessionID)
+    try {
+      return await s.compacting
+    } finally {
+      s.compacting = undefined
+      s.compactReply = undefined
+      this.notifyChanged(sessionID)
+    }
+  }
+
+  private async compactIdleSession(s: BridgeSession, signal: AbortSignal): Promise<string> {
+    const generation = s.startGeneration
+    await this.loadPersistedCooldown()
+    if (this.activeCooldownForSession(s)) return "Antigravity cooldown active. Retry /compact later."
+    signal.throwIfAborted()
+    const send = async (proc: AcpProcess, id: string) => {
+      if (!(await proc.supportsCompact(id))) return "Antigravity did not advertise /compact for this session."
+      signal.throwIfAborted()
+      if (s.startGeneration !== generation || this.disposed || proc.isClosed) throw new StaleAcpStartError()
+      s.compactReply = ""
+      try {
+        const result = await proc.prompt(id, [{ type: "text", text: "/compact" }], { signal, timeoutMs: 120_000 })
+        if (result.stopReason !== "end_turn") return `Antigravity /compact stopped: ${result.stopReason ?? "unknown"}.`
+        // Some agy versions treat /compact as ordinary text. Surface that reply
+        // instead of claiming the context shrank or sending the command twice.
+        return s.compactReply.trim() || "Sent /compact to Antigravity."
+      } catch (error) {
+        // An aborted/timed-out RPC can still be running server-side. Don't reuse
+        // that worker for the next prompt; the stored session remains resumable.
+        if (signal.aborted || (error as { acpTimeout?: boolean })?.acpTimeout) {
+          proc.notifyCancel(id)
+          proc.killImmediate()
+        }
+        throw error
+      }
+    }
+    if (s.pendingFreshHandoff || s.pendingPreambleSessionId) return "No Antigravity history to compact yet."
+    if (s.proc && !s.proc.isClosed && s.acpSessionId) return send(s.proc, s.acpSessionId)
+
+    // After a reload, resume the saved conversation without creating a new one
+    // or caching an empty tool catalog before the first primary request.
+    const id = s.acpSessionId ?? (await this.runStorageGet(s.sessionID))
+    if (!id) return "No saved Antigravity session to compact."
+    return this.withTemporaryProcess(s.cwd, signal, (_, update) => this.handleAcpUpdate(s, update), async (proc) => {
+      const resumed = await proc.resumeSession({ sessionId: id, cwd: s.cwd, mcpServers: [] })
+      return send(proc, resumed.sessionId ?? id)
+    })
   }
 
   async setMode(sessionID: string, mode: AcpMode): Promise<SessionPublicState> {
@@ -1777,6 +1871,7 @@ export class SessionBridgeManager {
     s: BridgeSession,
     params: AcpPermissionRequestParams,
   ): Promise<AcpPermissionOutcome> {
+    if (s.compacting) return { outcome: "cancelled" }
     const opts = params.options ?? []
     const allowOpt =
       opts.find(
@@ -1840,6 +1935,7 @@ export class SessionBridgeManager {
     s: BridgeSession,
     params: AcpElicitationRequestParams,
   ): Promise<AcpElicitationResponse> {
+    if (s.compacting) return { action: "decline" }
     let bridged
     try {
       bridged = elicitationToQuestions(params)
@@ -2162,6 +2258,12 @@ export class SessionBridgeManager {
 
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
     const kind = update.sessionUpdate
+    if (s.compacting) {
+      if (s.compactReply !== undefined && kind === "agent_message_chunk" && update.content && "text" in update.content) {
+        s.compactReply = (s.compactReply + (update.content.text ?? "")).slice(0, 2000)
+      }
+      return
+    }
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
       const title = update.title.trim()
       if (s.lastTitleSent !== title && !s.titleUpdating) {
@@ -2478,16 +2580,43 @@ export class SessionBridgeManager {
     this.notifyChanged(s.sessionID)
   }
 
+  private async generateIsolated(modelID: string, variant: string | undefined, options: LanguageModelV3CallOptions) {
+    await this.loadPersistedCooldown()
+    if (this.cooldownForModel(modelID)) throw new Error("Antigravity ACP cooldown active")
+    const chunks: string[] = []
+    const onUpdate = (_: string, update: AcpSessionUpdate) => {
+      if (update.sessionUpdate === "agent_message_chunk" && update.content && "text" in update.content) {
+        if (update.content.text) chunks.push(update.content.text)
+      }
+    }
+    return this.withTemporaryProcess(this.defaultCwd, options.abortSignal, onUpdate, async (proc) => {
+      const { sessionId } = await proc.newSession({ cwd: this.defaultCwd, mcpServers: [] })
+      try {
+        const target = resolveAcpModelTarget(this.catalog, modelID, variant)
+        await proc.setModel(sessionId, target.acpModelId)
+        await proc.setMode(sessionId, "plan")
+        const result = await proc.prompt(sessionId, buildTextOnlyHandoffPromptBlocks(options.prompt), {
+          signal: options.abortSignal,
+          timeoutMs: 120_000,
+        })
+        if (result.stopReason !== "end_turn" && result.stopReason !== "max_tokens") {
+          throw new Error(`Antigravity generation stopped: ${result.stopReason ?? "unknown"}`)
+        }
+        return this.createImmediateTextStream(chunks.join(""), result.stopReason, buildUsage(result.usage))
+      } finally {
+        await proc.closeSession(sessionId).catch(() => {})
+      }
+    })
+  }
+
   private createImmediateTextStream(
     text: string,
     rawFinish: string,
+    usage?: LanguageModelV3Usage,
   ): ReadableStream<LanguageModelV3StreamPart> {
-    // Local harness statuses (cooldown blocks, restarts, missing CLI), not
-    // turns that ran through `agy acp`. Tagged with a localStatus marker so
-    // hasUnseenNonAcpAssistantHistory skips them: they are neither a completed
-    // ACP handoff checkpoint nor a foreign model turn.
+    // Only local statuses lack usage. Keep them out of history handoffs.
     const id = "t_1"
-    const localMeta = { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } } as const
+    const localMeta = usage ? {} : { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } }
     return new ReadableStream<LanguageModelV3StreamPart>({
       start: (controller) => {
         controller.enqueue({ type: "stream-start", warnings: [] })
@@ -2504,8 +2633,8 @@ export class SessionBridgeManager {
         })
         controller.enqueue({
           type: "finish",
-          finishReason: { unified: "stop", raw: rawFinish },
-          usage: buildUsage(),
+          finishReason: { unified: rawFinish === "max_tokens" ? "length" : "stop", raw: rawFinish },
+          usage: usage ?? buildUsage(),
           ...localMeta,
         })
         controller.close()
@@ -2563,6 +2692,11 @@ export class SessionBridgeManager {
         const hdrs = options.headers ?? {}
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "__default__")
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
+        // Route before looking up or superseding a live turn, including one
+        // parked on an OpenCode tool. Older hosts omit the kind on primary calls.
+        const kind = hdrs["x-opencode-request-kind"] ?? "primary"
+        if (kind === "generate") return { stream: await bridge.generateIsolated(modelID, variant, options) }
+        if (kind !== "primary") throw new Error(`Unhandled Antigravity auxiliary request: ${kind}`)
         const s = bridge.getOrCreateSession(sessionID)
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
@@ -2636,6 +2770,10 @@ export class SessionBridgeManager {
         }
 
         await bridge.loadPersistedCooldown()
+        if (s.compacting) {
+          await s.compacting
+          options.abortSignal?.throwIfAborted()
+        }
 
         // Per-pool breaker: the global cooldown blocks everything, otherwise
         // only the current turn's quota pool is gated — switching pools works
