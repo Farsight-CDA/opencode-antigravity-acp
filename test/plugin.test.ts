@@ -2986,7 +2986,63 @@ describe("Token/context window usage reporting", () => {
     return { bridge, getOnUpdate: () => onUpdateRef }
   }
 
-  test("a) session/prompt usage wins over usage_update (used:0 and used=input+output)", async () => {
+  async function finishUsage(updates: AcpSessionUpdate[], usage?: Record<string, number>) {
+    const { bridge } = makeUsageBridge((onUpdate) => async (sid) => {
+      for (const update of updates) onUpdate(sid, update)
+      return { stopReason: "end_turn", usage }
+    })
+    try {
+      const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+        headers: { "x-opencode-session-id": "ses-usage" },
+      } as any)
+      const parts = await readAllParts(res.stream)
+      return parts.find((p) => p.type === "finish")!.usage
+    } finally {
+      await bridge.disposeAll()
+    }
+  }
+
+  test("agy 1.5.30: a cached follow-up includes cache reads in the context exactly once", async () => {
+    const usage = { inputTokens: 2135, cachedReadTokens: 8450, cachedWriteTokens: 0, outputTokens: 10, thoughtTokens: 8 }
+    for (const updates of [[], [{ sessionUpdate: "usage_update", used: 10595 }]]) {
+      const result = await finishUsage(updates, { ...usage, totalTokens: 10595 })
+      expect(result.inputTokens).toEqual({ total: 10585, noCache: 2135, cacheRead: 8450, cacheWrite: 0 })
+      expect(result.outputTokens).toEqual({ total: 10, text: 2, reasoning: 8 })
+    }
+    expect((await finishUsage([], usage)).inputTokens.total).toBe(10585)
+  })
+
+  test("agy 1.5.30: use only the last model call after a file read, even with a trailing zero", async () => {
+    const first = { inputTokens: 10066, outputTokens: 85, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 55, totalTokens: 10151 }
+    const last = { inputTokens: 12405, outputTokens: 105, cachedReadTokens: 7854, cachedWriteTokens: 0, thoughtTokens: 73, totalTokens: 20364 }
+    const result = await finishUsage([
+      { sessionUpdate: "usage_update", used: 10151, _meta: { antigravity: { turnUsage: first } } },
+      { sessionUpdate: "usage_update", used: 10213, _meta: { antigravity: { turnUsage: last } } },
+      { sessionUpdate: "usage_update", used: 0 },
+    ], last)
+    expect(result.inputTokens).toEqual({ total: 10193, noCache: 2339, cacheRead: 7854, cacheWrite: 0 })
+    expect(result.outputTokens).toEqual({ total: 20, text: 2, reasoning: 18 })
+  })
+
+  test("latest positive context wins over cumulative totals and can shrink after compaction", async () => {
+    // Captured three-read turn without the optional per-call metadata.
+    const cached = await finishUsage([{ sessionUpdate: "usage_update", used: 10509 }], {
+      inputTokens: 8794, outputTokens: 200, cachedReadTokens: 32637, thoughtTokens: 105, totalTokens: 41631,
+    })
+    expect(cached.inputTokens.total + cached.outputTokens.total).toBe(10509)
+
+    const updates = [28041, 10827, 0].map((used) => ({ sessionUpdate: "usage_update", used }))
+    const result = await finishUsage(updates, {
+      inputTokens: 16716, outputTokens: 206, cachedReadTokens: 24312, cachedWriteTokens: 100, totalTokens: 41334,
+    })
+    const input = result.inputTokens
+    expect(input.total + result.outputTokens.total).toBe(10827)
+    expect(input.cacheRead + input.cacheWrite + input.noCache).toBe(input.total)
+    expect((await finishUsage(updates)).inputTokens.total).toBe(10827)
+  })
+
+  test("keeps the cache breakdown when the prompt total already includes cache tokens", async () => {
     const fullUsage = {
       inputTokens: 1000,
       outputTokens: 200,
@@ -3046,7 +3102,7 @@ describe("Token/context window usage reporting", () => {
     await bridge.disposeAll()
   })
 
-  test("b) usage_update used as fallback when prompt omits usage; used:0 ignored", async () => {
+  test("usage_update used as fallback when prompt omits usage; used:0 ignored", async () => {
     // Fallback: used > 0
     {
       const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
@@ -3081,7 +3137,7 @@ describe("Token/context window usage reporting", () => {
     }
   })
 
-  test("c) lastContextUsed cleared at start of new turn (no bleed into turn 2)", async () => {
+  test("context usage does not carry over to the next turn", async () => {
     let calls = 0
     const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
       calls++
@@ -3109,7 +3165,7 @@ describe("Token/context window usage reporting", () => {
     await bridge.disposeAll()
   })
 
-  test("d) finishTurnCleanStop preserves lastContextUsed after interrupt/error", async () => {
+  test("finishTurnCleanStop preserves context usage after interrupt/error", async () => {
     const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
       onUpdate?.(sid, { sessionUpdate: "usage_update", used: 7777 })
       throw new Error("API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached")

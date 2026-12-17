@@ -163,6 +163,7 @@ interface ActiveTurn {
   promptSettled: boolean
   abortedOnApiError?: boolean
   promptResult?: AcpPromptResult
+  contextUsage?: ContextUsage
   promptError?: Error
 }
 
@@ -206,7 +207,6 @@ interface BridgeSession {
   settlingPrompt?: Promise<void>
   /** Foreground reservations held by live doStream turns (excluded from idle LRU). */
   foregroundCount?: number
-  lastContextUsed?: number
   /**
    * Signature of the MCP tool set actually served to `acpSessionId` at
    * session/new time (`agy acp` fetches `tools/list` once and caches it).
@@ -331,57 +331,56 @@ function catalogSignature(models: readonly AcpDiscoveredModel[]): string {
   return JSON.stringify(models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants]))
 }
 
-function buildUsage(
-  raw?: AcpPromptResult["usage"],
-  activeContextUsed?: number,
-): LanguageModelV3Usage {
-  const r = raw as (NonNullable<AcpPromptResult["usage"]> & Record<string, unknown>) | undefined
-  const asNum = (v: unknown): number | undefined =>
-    typeof v === "number" && Number.isFinite(v) ? v : undefined
-  const rawInput = asNum(r?.inputTokens) ?? asNum(r?.input_tokens)
-  const rawOutput = asNum(r?.outputTokens) ?? asNum(r?.output_tokens)
-  const rawTotal = asNum(r?.totalTokens) ?? asNum(r?.total_tokens)
-  const rawCacheRead = asNum(r?.cachedReadTokens) ?? asNum(r?.cached_read_tokens)
-  const rawCacheWrite = asNum(r?.cachedWriteTokens) ?? asNum(r?.cached_write_tokens)
-  const reasoning = asNum(r?.thoughtTokens) ?? asNum(r?.thought_tokens)
-  const derivedInputFromTotal =
-    rawTotal !== undefined && rawOutput !== undefined
-      ? Math.max(0, rawTotal - rawOutput)
-      : undefined
-  const fallbackContext =
-    typeof activeContextUsed === "number" &&
-    Number.isFinite(activeContextUsed) &&
-    activeContextUsed > 0
-      ? activeContextUsed
-      : undefined
-  const inputTotal = rawInput ?? derivedInputFromTotal ?? fallbackContext
-  const cacheRead =
-    rawCacheRead !== undefined && inputTotal !== undefined
-      ? Math.min(rawCacheRead, inputTotal)
-      : rawCacheRead
-  const cacheWrite =
-    rawCacheWrite !== undefined && inputTotal !== undefined
-      ? Math.min(rawCacheWrite, Math.max(0, inputTotal - (cacheRead ?? 0)))
-      : rawCacheWrite
-  const outputTotal = rawOutput
-  const noCache =
-    inputTotal !== undefined
-      ? Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0))
-      : undefined
-  const text =
-    outputTotal !== undefined ? Math.max(0, outputTotal - (reasoning ?? 0)) : undefined
+function usageCounters(raw?: AcpPromptResult["usage"]) {
+  const count = (n?: number) => typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : undefined
   return {
-    inputTokens: {
-      total: inputTotal,
-      noCache,
-      cacheRead,
-      cacheWrite,
-    },
-    outputTokens: {
-      total: outputTotal,
-      text,
-      reasoning,
-    },
+    total: count(raw?.totalTokens ?? raw?.total_tokens),
+    input: count(raw?.inputTokens ?? raw?.input_tokens),
+    output: count(raw?.outputTokens ?? raw?.output_tokens),
+    reasoning: count(raw?.thoughtTokens ?? raw?.thought_tokens),
+    read: count(raw?.cachedReadTokens ?? raw?.cached_read_tokens),
+    write: count(raw?.cachedWriteTokens ?? raw?.cached_write_tokens),
+  }
+}
+
+interface ContextUsage {
+  used: number
+  cumulative?: ReturnType<typeof usageCounters>
+  previous?: ReturnType<typeof usageCounters>
+}
+
+function buildUsage(raw?: AcpPromptResult["usage"], context?: ContextUsage): LanguageModelV3Usage {
+  const usage = context?.cumulative ?? usageCounters(raw)
+  const prior = context?.previous
+  // agy reports cumulative counters after each internal call. Only subtract consecutive
+  // snapshots when the difference matches the entire current window (including output).
+  const base =
+    usage.total !== undefined && prior?.total !== undefined && usage.total - prior.total === context?.used
+      ? prior
+      : undefined
+  const delta = (key: "output" | "reasoning" | "read" | "write", max = Infinity) => {
+    const current = usage[key]
+    const previous = base?.[key] ?? 0
+    return current === undefined || current < previous ? undefined : Math.min(current - previous, max)
+  }
+  // OpenCode adds output back to input when estimating context. Without a live reading,
+  // prefer the reported total: agy can report cache reads separately from inputTokens.
+  const window = context?.used ?? usage.total
+  const outputTotal = delta("output", window)
+  const reasoning = delta("reasoning", outputTotal)
+  const inputTotal =
+    window !== undefined
+      ? window - (outputTotal ?? 0)
+      : usage.input === undefined
+        ? undefined
+        : usage.input + (usage.read ?? 0) + (usage.write ?? 0)
+  const cacheRead = delta("read", inputTotal)
+  const cacheWrite = delta("write", inputTotal === undefined ? undefined : inputTotal - (cacheRead ?? 0))
+  const noCache = inputTotal === undefined ? undefined : inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0)
+  const text = outputTotal === undefined ? undefined : outputTotal - (reasoning ?? 0)
+  return {
+    inputTokens: { total: inputTotal, noCache, cacheRead, cacheWrite },
+    outputTokens: { total: outputTotal, text, reasoning },
   }
 }
 
@@ -1039,7 +1038,6 @@ export class SessionBridgeManager {
         s.pendingFreshHandoff = undefined
         s.pendingPreambleSessionId = undefined
         s.settlingPrompt = undefined
-        s.lastContextUsed = undefined
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
@@ -1136,7 +1134,6 @@ export class SessionBridgeManager {
         s.pendingFreshHandoff = undefined
         s.pendingPreambleSessionId = undefined
         s.settlingPrompt = undefined
-        s.lastContextUsed = undefined
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
@@ -1247,7 +1244,7 @@ export class SessionBridgeManager {
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified: "stop", raw: rawFinish },
-      usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
+      usage: buildUsage(turn.promptResult?.usage, turn.contextUsage),
       ...meta,
     })
     const ctrl = this.detachController(turn)
@@ -2198,8 +2195,14 @@ export class SessionBridgeManager {
     }
 
     if (kind === "usage_update") {
-      if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
-        s.lastContextUsed = update.used
+      const turn = s.activeTurn
+      if (turn && typeof update.used === "number" && Number.isFinite(update.used) && update.used > 0) {
+        const usage = update._meta?.antigravity?.turnUsage
+        turn.contextUsage = {
+          used: update.used,
+          cumulative: usage && usageCounters(usage),
+          previous: turn.contextUsage?.cumulative,
+        }
       }
       return
     }
@@ -2461,7 +2464,7 @@ export class SessionBridgeManager {
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified, raw: stopReason ?? "end_turn" },
-      usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
+      usage: buildUsage(turn.promptResult?.usage, turn.contextUsage),
       providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
     })
 
@@ -2863,7 +2866,6 @@ export class SessionBridgeManager {
           dispatchedCallIds: new Set(),
           promptSettled: false,
         }
-        s.lastContextUsed = undefined
         s.activeTurn = turn
         bridge.notifyChanged(sessionID)
 
