@@ -3273,7 +3273,7 @@ describe("Antigravity questions via OpenCode's question tool", () => {
   })
 })
 
-describe("Auxiliary session hooks, fallback title, parameterized data: URIs", () => {
+describe("Auxiliary session hooks, native titles, parameterized data: URIs", () => {
   type Reg = { name: string; fn: (input: any) => any; opts?: any }
 
   async function withPluginHooks(body: (regs: Reg[]) => Promise<void>) {
@@ -3333,37 +3333,23 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
     })
   }
 
-  test("title: the ACP-scoped local title hook keeps working next to the unscoped sanitizer", async () => {
+  test("title: skip ACP inference without claiming the session title", async () => {
     await withPluginHooks(async (regs) => {
       const scoped = regs.filter((r) => r.name === "title" && r.opts?.providerID === ACP_PROVIDER_ID)
       expect(scoped).toHaveLength(1)
-      const input: any = { model: { providerID: ACP_PROVIDER_ID }, messages: [{ role: "user", content: [{ type: "text", text: "  Hello   world " }] }] }
-      await Effect.runPromise(scoped[0].fn(input))
-      expect(input.result).toBe("Hello world")
-    })
-  })
-
-  test("title: an image- or file-only first user message gets a local 'Attachment' title", async () => {
-    await withPluginHooks(async (regs) => {
-      const scoped = regs.find((r) => r.name === "title" && r.opts?.providerID === ACP_PROVIDER_ID)!
-      const image: any = { model: { providerID: ACP_PROVIDER_ID }, messages: [{ role: "user", content: [{ type: "file", mediaType: "image/png", data: "QUFBQQ==" }] }] }
-      await Effect.runPromise(scoped.fn(image))
-      expect(image.result).toBe("Attachment")
-
-      const empty: any = { model: { providerID: ACP_PROVIDER_ID }, messages: [{ role: "user", content: [] }] }
-      await Effect.runPromise(scoped.fn(empty))
-      expect(empty.result).toBeUndefined()
-
-      const blank: any = { model: { providerID: ACP_PROVIDER_ID }, messages: [{ role: "user", content: [{ type: "text", text: "   " }] }] }
-      await Effect.runPromise(scoped.fn(blank))
-      expect(blank.result).toBeUndefined()
-
-      const textFirst: any = {
-        model: { providerID: ACP_PROVIDER_ID },
-        messages: [{ role: "user", content: [{ type: "file", mediaType: "image/png", data: "QUFBQQ==" }, { type: "text", text: "describe it" }] }],
+      for (const content of [
+        [{ type: "text", text: "Here is the first message of the conversation:\n\n<message>Fix tests</message>\n\nReply with only the title." }],
+        [{ type: "file", mediaType: "image/png", data: "QUFBQQ==" }],
+        [],
+      ]) {
+        const input: any = { model: { providerID: ACP_PROVIDER_ID }, messages: [{ role: "user", content }] }
+        await Effect.runPromise(scoped[0].fn(input))
+        expect(input.result).toBe("")
       }
-      await Effect.runPromise(scoped.fn(textFirst))
-      expect(textFirst.result).toBe("describe it")
+
+      const prior = { model: { providerID: ACP_PROVIDER_ID }, messages: [], result: "Another plugin's title" }
+      await Effect.runPromise(scoped[0].fn(prior))
+      expect(prior.result).toBe("Another plugin's title")
     })
   })
 
