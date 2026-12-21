@@ -3687,7 +3687,6 @@ describe("Auxiliary session hooks, native titles, parameterized data: URIs", () 
   test("the audio workaround follows the registered inputs across catalog reloads", async () => {
     await withPluginHooks(async regs => {
       const transform = unscoped(regs, "provider.transform")[0].fn
-      const context = unscoped(regs, "context")[0].fn
       const id = "gemini-4-neon"
       const media = Media.from({ type: "bytes", data: Buffer.alloc(32), mediaType: "audio/wav" })
       for (const audio of [true, false]) {
@@ -3699,11 +3698,13 @@ describe("Auxiliary session hooks, native titles, parameterized data: URIs", () 
           add: (entry: any) => { registered = entry.models },
         })
         expect(registered.find(m => m.id === id).capabilities.input).toEqual(input)
-        const messages = [{ role: "user", content: [{ type: "media", media }] }]
-        await Effect.runPromise(context({
-          model: { providerID: ACP_PROVIDER_ID, id }, sessionID: "audio-test", messages, tools: {},
-        }))
-        expect(messages[0].content[0].media.mediaType !== "audio/wav").toBe(audio)
+        for (const hook of ["context", "generate"]) {
+          const messages = [{ role: "user", content: [{ type: "media", media }] }]
+          await Effect.runPromise(unscoped(regs, hook)[0].fn({
+            model: { providerID: ACP_PROVIDER_ID, id }, sessionID: "audio-test", messages, tools: {},
+          }))
+          expect(messages[0].content[0].media.mediaType).toBe(audio ? "application/x-antigravity-audio-wav" : "audio/wav")
+        }
       }
     })
   })
