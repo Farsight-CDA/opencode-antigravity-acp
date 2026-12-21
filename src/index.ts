@@ -7,9 +7,14 @@ import {
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
 import { AcpRpc } from "./rpc.js"
+import { modelInputs } from "./model-inputs.js"
 import { SessionBridgeManager } from "./session-bridge.js"
 
-function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
+function buildModelEntries(
+  models: readonly AcpDiscoveredModel[],
+  bridgeGeneration: string,
+  inputs: ReadonlyMap<string, string[]>,
+): any[] {
   return models.map((m) => ({
     id: m.id,
     modelID: m.id,
@@ -27,7 +32,7 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
     settings: { antigravityBridgeGeneration: bridgeGeneration },
     capabilities: {
       tools: true,
-      input: ["text", "image", "audio"],
+      input: inputs.get(m.id),
       output: ["text"],
     },
     variants: m.variants.map((v) => ({ id: v.id })),
@@ -59,7 +64,11 @@ export default Plugin.define({
 
       const cacheStatus = yield* Effect.promise(() => bridge.loadCachedModels())
 
+      const inputs = new Map<string, string[]>()
       yield* ctx.provider.transform((editor) => {
+        const models = bridge.getModels()
+        inputs.clear()
+        for (const model of models) inputs.set(model.id, modelInputs(editor, model.id))
         if (editor.get(ACP_PROVIDER_ID as any)) {
           editor.remove(ACP_PROVIDER_ID as any)
         }
@@ -70,7 +79,7 @@ export default Plugin.define({
             activation: "enabled",
             package: "aisdk:antigravity-acp",
           } as any,
-          models: buildModelEntries(bridge.getModels(), bridgeGeneration) as any,
+          models: buildModelEntries(models, bridgeGeneration, inputs) as any,
         })
       })
 
@@ -104,7 +113,7 @@ export default Plugin.define({
       yield* ctx.session.hook("context", (input) =>
         Effect.sync(() => {
           if (input.model.providerID === ACP_PROVIDER_ID) {
-            sanitizeForAcpModel(input.messages as any[])
+            sanitizeForAcpModel(input.messages as any[], inputs.get(input.model.id)?.includes("audio") ?? false)
             bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
               agent: input.agent,
