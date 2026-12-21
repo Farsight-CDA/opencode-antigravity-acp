@@ -132,6 +132,7 @@ export type AcpPermissionOutcome =
 export type AcpContentBlock =
   | { readonly type: "text"; readonly text: string }
   | { readonly type: "image"; readonly data: string; readonly mimeType: string }
+  | { readonly type: "audio"; readonly data: string; readonly mimeType: string }
 
 export interface AcpSessionUpdate {
   readonly sessionUpdate: string

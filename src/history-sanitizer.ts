@@ -135,11 +135,17 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
   }
 }
 
-/**
- * Rewrites native compaction parts, effort parts, and provider media refs before
- * OpenCode's AI SDK adapter serializes history into LanguageModelV3Prompt.
- */
+// OpenCode 2.6 checks audio against a fixed list of HTTP APIs before calling
+// custom AI SDK providers. Carry inline audio as an ACP-specific file on this
+// request only; attachmentBlock restores the MIME type for session/prompt.
+const ACP_AUDIO_PREFIX = "application/x-antigravity-audio-"
+
+/** Prepare the current request without changing stored media or older turns. */
 export function sanitizeForAcpModel(messages: any[]): void {
+  const latestUser = messages.findLastIndex((message) => message?.role === "user")
+  // Custom files don't count towards OpenCode 2.6's inline audio limits.
+  let audioCount = 0
+  let audioBudget = 60 * 1024 * 1024 // encoded bytes
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]
     if (!msg || !Array.isArray(msg.content)) continue
@@ -163,6 +169,26 @@ export function sanitizeForAcpModel(messages: any[]): void {
       }
       if (part.type === "effort") {
         changed = true
+        continue
+      }
+      if (
+        i === latestUser &&
+        part.type === "media" &&
+        (part.media?.source?.type === "bytes" || part.media?.source?.type === "base64") &&
+        part.media.mediaType?.startsWith("audio/")
+      ) {
+        changed = true
+        const { type, data } = part.media.source
+        audioBudget -= type === "bytes" ? 4 * Math.ceil(data.byteLength / 3) : data.length
+        if (++audioCount > 4 || audioBudget < 0) {
+          nextContent.push({ type: "text", text: "[Audio omitted: inline audio limit exceeded]" })
+          continue
+        }
+        const mediaType = ACP_AUDIO_PREFIX + part.media.mediaType.slice("audio/".length)
+        // The adapter checks instanceof against the host's own Media.Asset.
+        const source = { ...part.media.source, mediaType }
+        const media = new part.media.constructor({ ...part.media, source, mediaType })
+        nextContent.push({ ...part, media })
         continue
       }
       if (part.type === "media" && part.media?.source?.type === "ref") {
@@ -382,6 +408,20 @@ function isInlineBase64(data: string): boolean {
   return /^[A-Za-z0-9+/]*={0,2}$/.test(data)
 }
 
+function attachmentBlock(part: {
+  data: Uint8Array | string | URL
+  mediaType: string
+  filename?: string
+}): AcpContentBlock {
+  const data = fileDataToBase64(part.data)
+  const mimeType = part.mediaType.startsWith(ACP_AUDIO_PREFIX)
+    ? "audio/" + part.mediaType.slice(ACP_AUDIO_PREFIX.length)
+    : part.mediaType
+  if (data && mimeType.startsWith("image/")) return { type: "image", data, mimeType }
+  if (data && mimeType.startsWith("audio/")) return { type: "audio", data, mimeType }
+  return { type: "text", text: `[Attached file: ${part.filename ?? "file"} (${mimeType})]` }
+}
+
 /**
  * Legacy cross-model catch-up builder (pre-Thin mode).
  * @deprecated Strict Thin ACP Mode must use {@link buildThinAcpPromptBlocks} —
@@ -439,15 +479,7 @@ export function buildAcpPromptBlocks(
           blocks.push({ type: "text", text: part.text })
         }
       } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
-        }
+        blocks.push(attachmentBlock(part))
       }
     }
   }
@@ -484,15 +516,7 @@ export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpCont
           blocks.push({ type: "text", text: part.text })
         }
       } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
-        }
+        blocks.push(attachmentBlock(part))
       }
     }
   }
@@ -662,15 +686,7 @@ export function buildTextOnlyHandoffPromptBlocks(
           blocks.push({ type: "text", text: part.text })
         }
       } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
-        }
+        blocks.push(attachmentBlock(part))
       }
     }
   }
