@@ -141,7 +141,7 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
 const ACP_AUDIO_PREFIX = "application/x-antigravity-audio-"
 
 /** Prepare the current request without changing stored media or older turns. */
-export function sanitizeForAcpModel(messages: any[]): void {
+export function sanitizeForAcpModel(messages: any[], allowAudio = false): void {
   const latestUser = messages.findLastIndex((message) => message?.role === "user")
   // Custom files don't count towards OpenCode 2.6's inline audio limits.
   let audioCount = 0
@@ -172,6 +172,7 @@ export function sanitizeForAcpModel(messages: any[]): void {
         continue
       }
       if (
+        allowAudio &&
         i === latestUser &&
         part.type === "media" &&
         (part.media?.source?.type === "bytes" || part.media?.source?.type === "base64") &&

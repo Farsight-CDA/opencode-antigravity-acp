@@ -4,6 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { Effect, Stream } from "effect"
 import { Media } from "@opencode/ai/effect"
+import { modelInputs } from "../src/model-inputs.js"
 import {
   AgyNotFoundError,
   FALLBACK_MODELS,
@@ -1025,6 +1026,20 @@ describe("History sanitizer & cross-model context handoff", () => {
     await bridge.disposeAll()
   })
 
+  test("limits catalog inputs to ACP formats and defaults unknown models to text and images", () => {
+    const entry = (...input: string[]) => ({ capabilities: { input } })
+    const catalog = new Map([
+      ["google", { models: new Map([["future", entry("text", "audio", "image/png", "pdf", "video")]]) }],
+      ["anthropic", { models: new Map([["claude", entry("text", "image", "pdf")]]) }],
+      ["openai", { models: new Map([["text-only", entry("text")]]) }],
+    ])
+    expect(modelInputs(catalog, "future")).toEqual(["text", "image", "audio"])
+    expect(modelInputs(catalog, "claude")).toEqual(["text", "image"])
+    expect(modelInputs(catalog, "text-only")).toEqual(["text"])
+    expect(modelInputs(catalog, "future-orchestrator")).toEqual(["text", "image"])
+    expect(modelInputs(new Map(), "future")).toEqual(["text", "image"])
+  })
+
   test("preserves host media instances for the latest audio and restores the MIME type at ACP", () => {
     const data = Buffer.alloc(32, 1)
     const media = Media.from({ type: "bytes", data, mediaType: "audio/wav" })
@@ -1033,7 +1048,9 @@ describe("History sanitizer & cross-model context handoff", () => {
       { role: "user", content: [part] },
       { role: "user", content: Array(5).fill(part) },
     ]
-    sanitizeForAcpModel(messages)
+    sanitizeForAcpModel(messages, false)
+    expect(messages[1].content[0]).toBe(part)
+    sanitizeForAcpModel(messages, true)
     expect(messages[0].content[0]).toBe(part)
     expect(media.mediaType).toBe("audio/wav")
     const wrapped = messages[1].content[0].media
@@ -3646,7 +3663,10 @@ describe("Auxiliary session hooks, native titles, parameterized data: URIs", () 
         update: () => Effect.void,
         hook: (name: string, fn: any, opts?: any) => (regs.push({ name, fn, opts }), Effect.void),
       },
-      provider: { transform: () => Effect.void, reload: () => Effect.void },
+      provider: {
+        transform: (fn: Reg["fn"]) => (regs.push({ name: "provider.transform", fn }), Effect.void),
+        reload: () => Effect.void,
+      },
       aisdk: { hook: () => Effect.void },
       rpc: { register: () => Effect.void },
       event: { subscribe: () => Stream.empty },
@@ -3663,6 +3683,30 @@ describe("Auxiliary session hooks, native titles, parameterized data: URIs", () 
   }
 
   const unscoped = (regs: Reg[], name: string) => regs.filter((r) => r.name === name && !r.opts)
+
+  test("the audio workaround follows the registered inputs across catalog reloads", async () => {
+    await withPluginHooks(async regs => {
+      const transform = unscoped(regs, "provider.transform")[0].fn
+      const context = unscoped(regs, "context")[0].fn
+      const id = "gemini-4-neon"
+      const media = Media.from({ type: "bytes", data: Buffer.alloc(32), mediaType: "audio/wav" })
+      for (const audio of [true, false]) {
+        const input = audio ? ["text", "image", "audio"] : ["text", "image"]
+        const models = new Map([[id, { capabilities: { input } }]])
+        let registered: any[] = []
+        transform({
+          get: (provider: string) => provider === "google" ? { models } : undefined,
+          add: (entry: any) => { registered = entry.models },
+        })
+        expect(registered.find(m => m.id === id).capabilities.input).toEqual(input)
+        const messages = [{ role: "user", content: [{ type: "media", media }] }]
+        await Effect.runPromise(context({
+          model: { providerID: ACP_PROVIDER_ID, id }, sessionID: "audio-test", messages, tools: {},
+        }))
+        expect(messages[0].content[0].media.mediaType !== "audio/wav").toBe(audio)
+      }
+    })
+  })
 
   const acpTurn = () => ({
     role: "assistant",
