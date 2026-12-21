@@ -105,6 +105,16 @@ export default Plugin.define({
         { providerID: ACP_PROVIDER_ID as any },
       )
 
+      // Transient generation skips `context` but needs the same media and history conversion.
+      const prepareMessages = ({ model, messages }: { model: { providerID: string; id: string }; messages: unknown[] }) => {
+        if (model.providerID === ACP_PROVIDER_ID) {
+          sanitizeForAcpModel(messages, inputs.get(model.id)?.includes("audio") ?? false)
+        } else {
+          sanitizeForNonAcpModel(messages)
+        }
+      }
+      yield* ctx.session.hook("generate", (input) => Effect.sync(() => prepareMessages(input)))
+
       // Thin ACP: zero outer-harness prompt injection. Snapshot the live tool
       // catalog for the Code Mode MCP relay (default), then always clear outer
       // system instructions. `input.tools` is preserved in Code Mode so
@@ -112,8 +122,8 @@ export default Plugin.define({
       // opt-out (schemas are never injected either way).
       yield* ctx.session.hook("context", (input) =>
         Effect.sync(() => {
+          prepareMessages(input)
           if (input.model.providerID === ACP_PROVIDER_ID) {
-            sanitizeForAcpModel(input.messages as any[], inputs.get(input.model.id)?.includes("audio") ?? false)
             bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
               agent: input.agent,
@@ -129,16 +139,11 @@ export default Plugin.define({
               const question = input.tools.question
               input.tools = question ? { question } : {}
             }
-          } else {
-            sanitizeForNonAcpModel(input.messages as any[])
           }
         }),
       )
 
-      // Compaction, generate and title requests do not run `context`: the host hands their message list to
-      // their own hook. Without this, an ACP-hosted tool call stays a tool call in the history sent to another
-      // provider, which Anthropic Messages and OpenAI Chat can reject. The ACP model's own turns are sanitized by
-      // the `context` hook above, so this does nothing for it.
+      // Compaction and titles only need to rewrite ACP-hosted tool calls for other providers.
       const sanitizeOtherModels = (input: {
         readonly model: { readonly providerID: string }
         messages: unknown[]
@@ -147,7 +152,6 @@ export default Plugin.define({
           if (input.model.providerID !== ACP_PROVIDER_ID) sanitizeForNonAcpModel(input.messages as any[])
         })
       yield* ctx.session.hook("compaction", sanitizeOtherModels)
-      yield* ctx.session.hook("generate", sanitizeOtherModels)
       yield* ctx.session.hook("title", sanitizeOtherModels)
 
       yield* ctx.session.hook(
