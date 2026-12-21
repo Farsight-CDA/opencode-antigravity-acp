@@ -27,7 +27,7 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
     settings: { antigravityBridgeGeneration: bridgeGeneration },
     capabilities: {
       tools: true,
-      input: ["text", "image"],
+      input: ["text", "image", "audio"],
       output: ["text"],
     },
     variants: m.variants.map((v) => ({ id: v.id })),

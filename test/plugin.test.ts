@@ -3,6 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { Effect, Stream } from "effect"
+import { Media } from "@opencode/ai/effect"
 import {
   AgyNotFoundError,
   FALLBACK_MODELS,
@@ -23,6 +24,7 @@ import {
   STREAMED_API_ERROR_PATTERN,
   TEXT_ONLY_HANDOFF_HEADER,
   UNSAFE_INTERNAL_SIGNATURE,
+  buildAcpPromptBlocks,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   extractSafeAcpContext,
@@ -1021,6 +1023,53 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(JSON.stringify(capturedPrompt)).not.toContain("thin_history_locked")
     expect(bridge.hasSession("thin-sess")).toBe(true)
     await bridge.disposeAll()
+  })
+
+  test("preserves host media instances for the latest audio and restores the MIME type at ACP", () => {
+    const data = Buffer.alloc(32, 1)
+    const media = Media.from({ type: "bytes", data, mediaType: "audio/wav" })
+    const part = { type: "media", media }
+    const messages = [
+      { role: "user", content: [part] },
+      { role: "user", content: Array(5).fill(part) },
+    ]
+    sanitizeForAcpModel(messages)
+    expect(messages[0].content[0]).toBe(part)
+    expect(media.mediaType).toBe("audio/wav")
+    const wrapped = messages[1].content[0].media
+    expect(wrapped).toBeInstanceOf(Media.Asset)
+    expect(wrapped.mediaType).toStartWith("application/")
+    expect(messages[1].content[4].text).toContain("limit exceeded")
+    expect(buildThinAcpPromptBlocks([{
+      role: "user", content: [{ type: "file", data: wrapped.source.data, mediaType: wrapped.mediaType }],
+    }])).toEqual([{ type: "audio", mimeType: "audio/wav", data: data.toString("base64") }])
+  })
+
+  test("sends inline audio in order, without replaying older recordings or fetching URLs", () => {
+    const bytes = Buffer.from("audio sample")
+    const data = bytes.toString("base64")
+    const prompt = [
+      { role: "user", content: [{ type: "file", mediaType: "audio/wav", data: Buffer.from("old") }] },
+      { role: "assistant", content: [{ type: "text", text: "previous reply" }] },
+      { role: "user", content: [
+        { type: "file", mediaType: "audio/wav", data: bytes },
+        { type: "text", text: "compare" },
+        { type: "file", mediaType: "audio/ogg", data: `data:audio/ogg;base64,${data}` },
+        { type: "file", mediaType: "audio/mpeg", data: "https://example.com/song.mp3" },
+        { type: "file", mediaType: "audio/wav", data: "data:audio/wav;base64,broken!" },
+      ] },
+    ] satisfies import("@ai-sdk/provider").LanguageModelV3Prompt
+    for (const build of [buildThinAcpPromptBlocks, buildTextOnlyHandoffPromptBlocks, buildAcpPromptBlocks]) {
+      const blocks = build(prompt)
+      expect(blocks.slice(-5)).toEqual([
+        { type: "audio", mimeType: "audio/wav", data },
+        { type: "text", text: "compare" },
+        { type: "audio", mimeType: "audio/ogg", data },
+        { type: "text", text: "[Attached file: file (audio/mpeg)]" },
+        { type: "text", text: "[Attached file: file (audio/wav)]" },
+      ])
+      expect(JSON.stringify(blocks)).not.toContain(Buffer.from("old").toString("base64"))
+    }
   })
 
   test("buildTextOnlyHandoffPromptBlocks caps at 16k and drops tool/reasoning parts", () => {
