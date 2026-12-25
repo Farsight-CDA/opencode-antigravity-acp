@@ -524,6 +524,7 @@ export class AcpProcess {
   private closed = false
   private exitNotified = false
   private binary: string
+  private supportsSystemPromptAppend = false
 
   constructor(private readonly options: AcpProcessOptions) {
     const args = ["acp", "--stdio", "--process-per-session"]
@@ -883,8 +884,8 @@ export class AcpProcess {
     this.write({ jsonrpc: "2.0", method, params })
   }
 
-  initialize(): Promise<any> {
-    return this.request(
+  async initialize(): Promise<any> {
+    const result = await this.request(
       "initialize",
       {
         protocolVersion: 1,
@@ -895,15 +896,26 @@ export class AcpProcess {
       },
       15_000,
     )
+    this.supportsSystemPromptAppend =
+      result?.agentCapabilities?._meta?.antigravity?.systemPrompt?.append === true
+    return result
+  }
+
+  private instructionsMeta(instructions: string | undefined) {
+    return instructions && this.supportsSystemPromptAppend
+      ? { _meta: { antigravity: { systemPrompt: { append: instructions } } } }
+      : {}
   }
 
   newSession(params: {
     readonly cwd: string
     readonly mcpServers?: readonly AcpMcpServerHttp[]
+    readonly instructions?: string
   }): Promise<any> {
     const payload: any = {
       cwd: params.cwd,
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
+      ...this.instructionsMeta(params.instructions),
     }
     return this.request("session/new", payload, 30_000)
   }
@@ -912,11 +924,14 @@ export class AcpProcess {
     readonly sessionId: string
     readonly cwd: string
     readonly mcpServers?: readonly AcpMcpServerHttp[]
+    /** agy applies exactly the text sent with each resume; omitting it drops the earlier one. */
+    readonly instructions?: string
   }): Promise<any> {
     const payload: any = {
       sessionId: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
+      ...this.instructionsMeta(params.instructions),
     }
     // Resuming reloads the whole stored conversation, which can take long for a large one on a cold start. A
     // timed-out resume isn't replaced by a new conversation, so a short limit would fail every turn.

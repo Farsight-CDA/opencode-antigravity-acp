@@ -39,6 +39,7 @@ import {
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import { mapNativeTool } from "./native-tool-map.js"
 import { readAcpPreamble } from "./preamble.js"
+import { MAX_INSTRUCTION_BYTES, renderSessionInstructions } from "./session-instructions.js"
 import {
   elicitationToQuestions,
   parseQuestionToolAnswers,
@@ -217,6 +218,10 @@ interface BridgeSession {
    * session instead of reusing a stale 0-tool id.
    */
   acpToolsSignature?: string
+  /** Client instructions that `acpSessionId` was last created or resumed with. */
+  acpInstructions?: string
+  /** Entry keys already reported as too large, so the warning isn't repeated every turn. */
+  skippedInstructions?: string
 }
 
 interface WarmSpare {
@@ -1038,7 +1043,8 @@ export class SessionBridgeManager {
     const id = s.acpSessionId ?? (await this.runStorageGet(s.sessionID))
     if (!id) return "No saved Antigravity session to compact."
     return this.withTemporaryProcess(s.cwd, signal, (_, update) => this.handleAcpUpdate(s, update), async (proc) => {
-      const resumed = await proc.resumeSession({ sessionId: id, cwd: s.cwd, mcpServers: [] })
+      const instructions = await this.readInstructions(s)
+      const resumed = await proc.resumeSession({ sessionId: id, cwd: s.cwd, mcpServers: [], instructions })
       return send(proc, resumed.sessionId ?? id)
     })
   }
@@ -1472,6 +1478,27 @@ export class SessionBridgeManager {
     } catch {}
   }
 
+  /** Reads what clients attached to the session. OpenCode's own system prompt is never part of these entries. */
+  private async readInstructions(s: BridgeSession): Promise<string | undefined> {
+    try {
+      const entries = await Effect.runPromise(
+        this.ctx.session.instructions.entry.list({ sessionID: s.sessionID as any }),
+      )
+      const { text, skipped } = renderSessionInstructions(entries)
+      const skippedKeys = skipped.join(", ")
+      if (skippedKeys && skippedKeys !== s.skippedInstructions) {
+        console.warn(
+          `antigravity-acp: session instructions not sent, over the ${MAX_INSTRUCTION_BYTES}-byte limit: ${skippedKeys}`,
+        )
+      }
+      s.skippedInstructions = skippedKeys
+      return text
+    } catch {
+      // Keep what the session already has.
+      return s.acpInstructions
+    }
+  }
+
   private async ensureAcpSession(
     s: BridgeSession,
     opts?: { readonly retryOnStale?: boolean; readonly markFreshHandoff?: boolean },
@@ -1507,9 +1534,14 @@ export class SessionBridgeManager {
         // (warmed empty list, or mid-session tool/agent change), refresh the
         // ACP session on the SAME proc (no extra spawn) with the correct tools.
         // freshSession=true arms the plain-text handoff so history is preserved.
-        if (s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s)) {
-          const proc = s.proc
-          const staleId = s.acpSessionId
+        // Changed instructions only need a resume, which keeps agy's own history.
+        const proc = s.proc
+        const staleId = s.acpSessionId
+        const instructions = await this.readInstructions(s)
+        // The session can be reset or replaced while the entries are read.
+        if (s.proc !== proc || proc.isClosed || s.acpSessionId !== staleId || s.resetLock || s.startLock) continue
+        const toolsChanged = s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s)
+        if (toolsChanged || (s.acpInstructions ?? "") !== (instructions ?? "")) {
           try {
             if (s.codeModeEnabled) {
               await this.mcpRelay.start()
@@ -1533,11 +1565,16 @@ export class SessionBridgeManager {
             if (!proc.isClosed && staleId) {
               await proc.closeSession(staleId).catch(() => {})
             }
-            const res = await proc.newSession({ cwd: s.cwd, mcpServers })
-            if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
-            s.acpSessionId = String(res.sessionId)
-            s.pendingPreambleSessionId = s.acpSessionId
-            s.acpToolsSignature = acpToolsSignatureFor(s)
+            if (toolsChanged) {
+              const res = await proc.newSession({ cwd: s.cwd, mcpServers, instructions })
+              if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
+              s.acpSessionId = String(res.sessionId)
+              s.pendingPreambleSessionId = s.acpSessionId
+              s.acpToolsSignature = acpToolsSignatureFor(s)
+            } else {
+              await proc.resumeSession({ sessionId: staleId, cwd: s.cwd, mcpServers, instructions })
+            }
+            s.acpInstructions = instructions
             s.lastModelId = undefined
             s.lastModeApplied = undefined
             s.lastError = null
@@ -1545,9 +1582,9 @@ export class SessionBridgeManager {
               await proc.setMode(s.acpSessionId, s.mode).catch(() => {})
               s.lastModeApplied = s.mode
             }
-            await this.runStorageSet(s.sessionID, s.acpSessionId)
+            if (toolsChanged) await this.runStorageSet(s.sessionID, s.acpSessionId)
             this.notifyChanged(s.sessionID)
-            return { proc, acpSessionId: s.acpSessionId, freshSession: true }
+            return { proc, acpSessionId: s.acpSessionId, freshSession: toolsChanged }
           } catch {
             // Refresh failed: drop the stale id so the full start path below
             // spawns cleanly instead of reusing a broken session.
@@ -1557,7 +1594,7 @@ export class SessionBridgeManager {
             s.lastModeApplied = undefined
           }
         } else {
-          return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession: false }
+          return { proc, acpSessionId: staleId, freshSession: false }
         }
       }
       break
@@ -1591,6 +1628,7 @@ export class SessionBridgeManager {
           s.cwd = dir
         }
       } catch {}
+      const instructions = await this.readInstructions(s)
 
       if (this.disposed) throw new PluginDisposedError()
       const codeModeEnabled = s.codeModeEnabled
@@ -1676,6 +1714,7 @@ export class SessionBridgeManager {
               sessionId: storedId,
               cwd: s.cwd,
               mcpServers,
+              instructions,
             })
             // ACP allows session/resume to succeed with `{}` without echoing the sessionId.
             if (res && typeof res === "object" && !Array.isArray(res)) {
@@ -1695,6 +1734,7 @@ export class SessionBridgeManager {
           res = await proc.newSession({
             cwd: s.cwd,
             mcpServers,
+            instructions,
           })
         }
 
@@ -1728,6 +1768,7 @@ export class SessionBridgeManager {
             freshSession || deliveredPreambleId !== s.acpSessionId ? s.acpSessionId : undefined
         }
         s.acpToolsSignature = acpToolsSignatureFor(s)
+        s.acpInstructions = instructions
         s.lastError = null
         // A warm-driven fresh *replacement* (a stored id existed but resume
         // failed) owns no server-side history: arm the text-handoff restore
