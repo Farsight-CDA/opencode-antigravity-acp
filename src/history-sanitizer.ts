@@ -565,7 +565,7 @@ export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpCont
  * Detects OpenCode session history produced by non-ACP models.
  * In Thin ACP Mode Antigravity owns its own session history, so a thread that
  * already contains non-ACP assistant turns must not be replayed into `agy acp`
- * — the user should start a fresh session or run `/agy-reset`.
+ * — the user should start a fresh session.
  */
 export function hasNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): boolean {
   for (const msg of prompt) {

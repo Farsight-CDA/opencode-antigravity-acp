@@ -4,4 +4,3 @@ node_modules/
 .env
 .env.*
 coverage/
-# Keep dist/gui-experimental.cjs tracked so OpenCode loads the prebuilt GUI bundle without a build step.

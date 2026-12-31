@@ -1798,7 +1798,7 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(blockedParts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("circuit_open")
     expect(factoryCalls.length).toBe(1)
     expect(factoryCalls[0]._state.prompts.length).toBe(promptsBefore)
-    // Session-bucket cooldown is exposed for the GUI banner.
+    // Session-bucket cooldown is exposed through the RPC state.
     expect(bridge.getState("ses-quota-1").cooldownUntil).toBeGreaterThan(Date.now())
 
     // Other pool proceeds immediately on the SAME live session.
@@ -4064,7 +4064,7 @@ describe("session/resume results and errors, cached catalog on empty discovery",
       const parts = await turn()
       const text = parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
       expect(text).toContain("Could not resume the Antigravity session")
-      expect(text).toContain("/agy-reset")
+      expect(text).toContain("open a new OpenCode session")
       expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("resume_failed")
       expect(calls.resume).toBe(1)
       expect(calls.newSession).toBe(0)
