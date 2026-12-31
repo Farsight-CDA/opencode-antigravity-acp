@@ -602,10 +602,22 @@ export function isLocalStatusMessage(msg: LanguageModelV3Prompt[number]): boolea
 }
 
 /**
+ * A summary that replaced earlier turns: OpenCode's checkpoint message, or a provider-native compaction part as
+ * rewritten by {@link sanitizeForAcpModel}.
+ */
+function isConversationSummary(msg: LanguageModelV3Prompt[number]): boolean {
+  if (msg.role !== "user" && msg.role !== "assistant") return false
+  const first = msg.content[0]
+  return first?.type === "text" && /^(<conversation-checkpoint>|\[Prior conversation summary\])\n/.test(first.text)
+}
+
+/**
  * T3-Code-style `create_with_handoff` detector.
  * Returns true only when there are UNSEEN non-ACP assistant turns since the
  * last ACP turn (i.e. the user switched to a normal model and back).
  * Normal ACP-to-ACP flow (only ACP assistant turns + latest user) returns false.
+ * An unseen summary counts too: agy compacts its own history, so another model
+ * wrote it, and the turns it replaced may be ones that agy never saw.
  *
  * Local plugin status replies (`localStatus: true`) are skipped entirely:
  * they are neither a completed ACP handoff checkpoint nor a foreign model turn.
@@ -625,11 +637,57 @@ export function hasUnseenNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): 
   const unseen = nonSystem.slice(lastAcpIdx + 1)
   for (const msg of unseen) {
     if (isLocalStatusMessage(msg as any)) continue
+    if (isConversationSummary(msg)) return true
     if (msg.role !== "assistant" || !Array.isArray(msg.content)) continue
     if (msg.content.length === 0) continue
     if (!hasAcpMarker(msg)) return true
   }
   return false
+}
+
+export interface InterruptedTurn {
+  /** Messages up to and including the step that called the tools. */
+  readonly prior: LanguageModelV3Prompt
+  /** What agy still has to be told. */
+  readonly blocks: AcpContentBlock[]
+}
+
+/**
+ * Finds tool results that agy is still missing because its turn ended while OpenCode ran the tools, e.g. when the
+ * plugin was reloaded during a question. The user message that started that turn must not be sent again: agy has
+ * already worked on it and would do everything twice. `delivered` has the calls whose results did reach agy.
+ */
+export function findInterruptedTurn(
+  prompt: LanguageModelV3Prompt,
+  delivered?: ReadonlySet<string>,
+): InterruptedTurn | undefined {
+  const messages = prompt.filter((m) => m.role !== "system" && !isLocalStatusMessage(m))
+  const stepIdx = messages.findLastIndex((m) => m.role === "assistant")
+  const step = messages[stepIdx]
+  if (step?.role !== "assistant" || !hasAcpMarker(step)) return undefined
+
+  const callIds = new Set<string>()
+  for (const part of step.content) {
+    if (part.type === "tool-call" && !part.providerExecuted) callIds.add(part.toolCallId)
+  }
+  const after = messages.slice(stepIdx + 1)
+  const userInputs = after.filter(isUserInput)
+  const results: string[] = []
+  for (const part of after.flatMap((m) => (m.role === "tool" ? m.content : []))) {
+    if (part.type !== "tool-result" || !callIds.has(part.toolCallId)) continue
+    const { text, isError } = formatToolResultOutput(part.output)
+    // With a new message to send, leave out what agy knows and the calls that failed because the user stopped the turn.
+    if (userInputs.length > 0 && (isError || delivered?.has(part.toolCallId))) continue
+    results.push(`[${part.toolName}${isError ? " failed" : ""}]\n${text}`)
+  }
+  if (results.length === 0) return undefined
+
+  const intro = "Your previous turn was interrupted before you received the results of these tool calls."
+  const task = userInputs.length > 0 ? "" : " Continue where you left off. Do not repeat steps that are already done."
+  return {
+    prior: messages.slice(0, stepIdx + 1),
+    blocks: [{ type: "text", text: `${intro}${task}\n\n${results.join("\n\n")}` }, ...userInputBlocks(userInputs)],
+  }
 }
 
 export const TEXT_ONLY_HANDOFF_HEADER =
@@ -658,10 +716,14 @@ function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
  * tool calls, tool results, schemas, todos, and approvals — followed by the
  * latest raw user prompt + attachments. Zero `<workspace_tools_bridge>`,
  * zero OpenCode system prompt, zero tool schema injection.
+ *
+ * A summary of earlier turns is passed on whole and doesn't count towards
+ * `maxChars`: it is all that is left of those turns, and OpenCode already
+ * limits its size. An interrupted turn takes the place of the latest prompt.
  */
 export function buildTextOnlyHandoffPromptBlocks(
   prompt: LanguageModelV3Prompt,
-  options?: { readonly maxChars?: number },
+  options?: { readonly maxChars?: number; readonly interrupted?: InterruptedTurn },
 ): AcpContentBlock[] {
   const maxChars = options?.maxChars ?? 16_000
   const nonSystem = prompt.filter((m) => m.role !== "system")
@@ -673,10 +735,11 @@ export function buildTextOnlyHandoffPromptBlocks(
     lastUserIdx--
   }
   const currentUserMsg = lastUserIdx >= 0 ? nonSystem[lastUserIdx] : undefined
-  const priorMsgs = lastUserIdx > 0 ? nonSystem.slice(0, lastUserIdx) : []
+  const priorMsgs = options?.interrupted?.prior ?? nonSystem.slice(0, Math.max(0, lastUserIdx))
+  const summaryIdx = priorMsgs.findLastIndex(isConversationSummary)
 
   const lines: string[] = []
-  for (const msg of priorMsgs) {
+  for (const msg of priorMsgs.slice(summaryIdx + 1)) {
     if (msg.role !== "user" && msg.role !== "assistant") continue
     // Local plugin status/cooldown notices are harness output, not conversation
     // history — never send them upstream as `[Historical assistant]` lines.
@@ -706,6 +769,8 @@ export function buildTextOnlyHandoffPromptBlocks(
     }
   }
 
+  if (summaryIdx >= 0) lines.unshift(extractHistoryText(priorMsgs[summaryIdx]))
+
   const blocks: AcpContentBlock[] = []
   if (lines.length > 0) {
     blocks.push({
@@ -714,17 +779,8 @@ export function buildTextOnlyHandoffPromptBlocks(
     })
   }
 
-  if (currentUserMsg && currentUserMsg.role === "user") {
-    for (const part of currentUserMsg.content) {
-      if (part.type === "text") {
-        if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
-        }
-      } else if (part.type === "file") {
-        blocks.push(attachmentBlock(part))
-      }
-    }
-  }
+  if (options?.interrupted) blocks.push(...options.interrupted.blocks)
+  else if (currentUserMsg?.role === "user") blocks.push(...userInputBlocks([currentUserMsg]))
 
   if (blocks.length === 0) {
     blocks.push({ type: "text", text: "Continue." })

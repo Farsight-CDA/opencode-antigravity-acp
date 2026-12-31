@@ -35,6 +35,7 @@ import {
   buildThinAcpPromptBlocks,
   countUserInputs,
   extractToolResultsFromPrompt,
+  findInterruptedTurn,
   hasUnseenNonAcpAssistantHistory,
   isSyntheticRestartAfterError,
   unsentUserInputs,
@@ -234,6 +235,10 @@ interface BridgeSession {
   acpInstructions?: string
   /** Entry keys already reported as too large, so the warning isn't repeated every turn. */
   skippedInstructions?: string
+  /** OpenCode tool calls whose results went to agy in the last step. */
+  deliveredCalls?: ReadonlySet<string>
+  /** When `proc` was first seen idle since its last use. */
+  idleSince?: number
 }
 
 interface WarmSpare {
@@ -283,6 +288,13 @@ class AcpResumeFailedError extends Error {
  * resetSession (never a session with an active turn or an in-flight start).
  */
 const MAX_IDLE_WARMED_SESSIONS = 2
+
+/**
+ * An idle `agy acp` keeps several hundred MB, so it is stopped after this time. The next turn starts a new one and
+ * resumes the stored conversation, which takes about a second.
+ */
+const IDLE_PROC_TIMEOUT_MS = 30 * 60_000
+const IDLE_CHECK_INTERVAL_MS = 60_000
 
 export type QuotaBucket = "claude-gpt" | "gemini" | "other"
 
@@ -508,6 +520,7 @@ export class SessionBridgeManager {
    */
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
+  private readonly idleCheck: ReturnType<typeof setInterval>
 
   constructor(
     private readonly ctx: Plugin.Context,
@@ -537,6 +550,8 @@ export class SessionBridgeManager {
       callTool: (sessionID, toolName, args, signal) =>
         this.handleIncomingMcpCall(sessionID, toolName, args, signal),
     })
+    this.idleCheck = setInterval(() => this.stopIdleProcs(), IDLE_CHECK_INTERVAL_MS)
+    this.idleCheck.unref?.()
   }
 
   async start(): Promise<void> {
@@ -831,6 +846,7 @@ export class SessionBridgeManager {
     if (this.isCircuitOpen()) return this.getState(sessionID ?? "")
     if (sessionID && sessionID.length > 0) {
       const s = this.getOrCreateSession(sessionID)
+      s.idleSince = undefined
       if (!s.proc && !s.startLock && !s.compacting) {
         // Pre-warm in the background; a real turn joins via startLock or reuses the install.
         // No retry on stale: if a reset invalidates this warm, it stays torn
@@ -934,23 +950,40 @@ export class SessionBridgeManager {
       // never interrupted by eviction.
       const victim = this.sessions.get(victimID)
       if (!victim || victim.activeTurn || victim.startLock || (victim.foregroundCount && victim.foregroundCount > 0)) break
-      this.untrackWarmedIdle(victimID)
-      try {
-        // LRU eviction disposes ONLY the in-memory proc and clears s.proc —
-        // it must NOT call resetSession / runStorageRemove, which would erase
-        // the persisted acpSessionId needed for a later resume.
-        const proc = victim.proc
-        if (proc) {
-          this.intentionallyDisposed.add(proc)
-          this.activeProcs.delete(proc)
-          if (victim.proc === proc) victim.proc = undefined
-          if (!proc.isClosed) {
-            try {
-              await proc.dispose()
-            } catch {}
-          }
-        }
-      } catch {}
+      await this.stopProc(victim)
+    }
+  }
+
+  /**
+   * Stops a session's `agy acp` but keeps its ACP session ID, in memory and in storage, so that the next turn resumes
+   * the conversation. That turn waits on `resetLock` until the old process is gone.
+   */
+  private async stopProc(s: BridgeSession): Promise<void> {
+    const proc = s.proc
+    if (!proc) return
+    this.intentionallyDisposed.add(proc)
+    this.activeProcs.delete(proc)
+    this.untrackWarmedIdle(s.sessionID)
+    s.proc = undefined
+    s.lastModelId = undefined
+    s.lastModeApplied = undefined
+    s.idleSince = undefined
+    const stopped = proc.dispose().catch(() => {})
+    s.resetLock = stopped
+    await stopped
+    if (s.resetLock === stopped) s.resetLock = undefined
+    this.notifyChanged(s.sessionID)
+  }
+
+  /** agy keeps a turn open while its background commands run, so a session without a turn has no work left. */
+  private stopIdleProcs(now = Date.now()): void {
+    for (const s of this.sessions.values()) {
+      if (!s.proc || s.activeTurn || s.foregroundCount || s.compacting || s.startLock || s.resetLock) {
+        s.idleSince = undefined
+        continue
+      }
+      s.idleSince ??= now
+      if (now - s.idleSince >= IDLE_PROC_TIMEOUT_MS) void this.stopProc(s)
     }
   }
 
@@ -1016,6 +1049,7 @@ export class SessionBridgeManager {
       return "Antigravity is busy. Retry /compact after the turn finishes."
     }
     this.untrackWarmedIdle(sessionID)
+    s.idleSince = undefined
     s.compacting = this.compactIdleSession(s, signal).catch((error) =>
       `Antigravity /compact failed: ${error instanceof Error ? error.message : String(error)}`,
     )
@@ -1378,6 +1412,7 @@ export class SessionBridgeManager {
 
   async disposeAll(): Promise<void> {
     this.disposed = true
+    clearInterval(this.idleCheck)
     // Let an in-flight spare warm settle, then dispose it so zero orphan procs leak.
     const warmLock = this.warmSpareLock
     if (warmLock) {
@@ -2803,6 +2838,7 @@ export class SessionBridgeManager {
         if (kind === "generate") return { stream: await bridge.generateIsolated(modelID, variant, options) }
         if (kind !== "primary") throw new Error(`Unhandled Antigravity auxiliary request: ${kind}`)
         const s = bridge.getOrCreateSession(sessionID)
+        s.idleSince = undefined
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
         const existingTurn = s.activeTurn
@@ -2816,6 +2852,7 @@ export class SessionBridgeManager {
             resolveAcpModelTarget(bridge.catalog, modelID, variant).acpModelId === s.lastModelId
           if (matchedResults.size > 0 || resumesYield) {
             existingTurn.yielded = false
+            s.deliveredCalls = new Set(matchedResults.keys())
             const steerBlocks = userInputBlocks(unsentUserInputs(options.prompt, s.sentUserInputs ?? 0))
             const stream = bridge.createBoundStream(s, existingTurn, options.abortSignal, (controller) => {
               while (existingTurn.bufferedParts.length > 0) {
@@ -3103,13 +3140,14 @@ export class SessionBridgeManager {
           await bridge.runStorageSet(sessionID, acpSessionId)
         }
         options.abortSignal?.throwIfAborted()
+        const interrupted = needsHandoff ? undefined : findInterruptedTurn(options.prompt, s.deliveredCalls)
         const promptBlocks =
           needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
-            ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
-            : buildThinAcpPromptBlocks(options.prompt)
+            ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000, interrupted })
+            : (interrupted?.blocks ?? buildThinAcpPromptBlocks(options.prompt))
         // Messages that arrived together, e.g. two sent while the last answer was being written, all go out.
         const unsent = s.sentUserInputs === undefined ? [] : unsentUserInputs(options.prompt, s.sentUserInputs)
-        if (!needsHandoff && !hadFreshStart && unsent.length > 1) {
+        if (!needsHandoff && !hadFreshStart && !interrupted && unsent.length > 1) {
           promptBlocks.splice(0, promptBlocks.length, ...userInputBlocks(unsent))
         }
 
