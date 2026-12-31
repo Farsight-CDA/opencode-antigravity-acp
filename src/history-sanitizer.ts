@@ -491,6 +491,40 @@ export function buildAcpPromptBlocks(
   return blocks
 }
 
+type UserMessage = Extract<LanguageModelV3Prompt[number], { role: "user" }>
+
+/** User messages, without the one OpenCode's AI SDK route adds to carry a tool result's media. */
+function isUserInput(msg: LanguageModelV3Prompt[number]): msg is UserMessage {
+  if (msg.role !== "user") return false
+  const first = msg.content[0]
+  return !(msg.content.length > 1 && first.type === "text" && first.text === "Attached media from tool result:")
+}
+
+export function countUserInputs(prompt: LanguageModelV3Prompt): number {
+  return prompt.filter(isUserInput).length
+}
+
+/**
+ * User messages at the end of the prompt that agy has not received yet. OpenCode can deliver several at once, and it
+ * can put them behind a tool result. `sent` is the user message count of the last prompt that reached agy. History can
+ * also shrink (undo, compaction); then the count says nothing and everything after the last model output is new.
+ */
+export function unsentUserInputs(prompt: LanguageModelV3Prompt, sent: number): UserMessage[] {
+  const nonSystem = prompt.filter((m) => m.role !== "system")
+  const trailing = nonSystem.slice(nonSystem.findLastIndex((m) => m.role !== "user") + 1).filter(isUserInput)
+  const added = countUserInputs(prompt) - sent
+  return added < 0 ? trailing : trailing.slice(Math.max(0, trailing.length - added))
+}
+
+export function userInputBlocks(messages: readonly UserMessage[]): AcpContentBlock[] {
+  const blocks: AcpContentBlock[] = []
+  for (const part of messages.flatMap((m) => m.content)) {
+    if (part.type === "file") blocks.push(attachmentBlock(part))
+    else if (part.text.length > 0) blocks.push({ type: "text", text: part.text })
+  }
+  return blocks
+}
+
 /**
  * Thin-client prompt builder (ToS-compliant).
  * Sends ONLY the raw latest human prompt to `agy acp` with zero injected

@@ -123,7 +123,10 @@ export default Plugin.define({
       yield* ctx.session.hook("context", (input) =>
         Effect.sync(() => {
           prepareMessages(input)
-          if (input.model.providerID === ACP_PROVIDER_ID) {
+          if (input.model.providerID !== ACP_PROVIDER_ID) {
+            // The user switched models with the message that agy was about to receive.
+            void bridge.stopYieldedTurn(input.sessionID)
+          } else {
             bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
               agent: input.agent,
@@ -251,7 +254,12 @@ export default Plugin.define({
       yield* Effect.forkScoped(
         ctx.event
           .subscribe({
-            types: ["session.execution.interrupted", "session.execution.failed", "session.deleted"],
+            types: [
+              "session.execution.succeeded",
+              "session.execution.interrupted",
+              "session.execution.failed",
+              "session.deleted",
+            ],
           })
           .pipe(
             Stream.runForEach((evt: any) => {
@@ -264,6 +272,10 @@ export default Plugin.define({
                   await bridge.deleteSession(sid)
                   return
                 }
+                if (evt.type === "session.execution.succeeded") {
+                  await bridge.stopYieldedTurn(sid)
+                  return
+                }
                 await bridge.handleInterrupt(
                   sid,
                   evt.type === "session.execution.interrupted"
@@ -272,6 +284,24 @@ export default Plugin.define({
                 )
               })
             }),
+            Effect.catch(() => Effect.void),
+          ),
+      )
+
+      // Tells a running agy turn that a message is waiting. Separate from the subscription above, so that Stop keeps
+      // working if this one fails; messages then arrive at the end of the turn.
+      yield* Effect.forkScoped(
+        ctx.event
+          .subscribe({
+            types: [
+              "session.inbox.enqueued",
+              "session.inbox.delivery.changed",
+              "session.inbox.delivered",
+              "session.inbox.cancelled",
+            ],
+          })
+          .pipe(
+            Stream.runForEach((evt) => Effect.sync(() => bridge.handleInboxEvent(evt))),
             Effect.catch(() => Effect.void),
           ),
       )
