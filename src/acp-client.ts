@@ -435,16 +435,15 @@ const KNOWN_AUTH_METHODS: readonly string[] = [
 ]
 
 /**
- * Resolves which ACP auth method to use.
- * Explicit `ANTIGRAVITY_ACP_AUTH_METHOD` wins; otherwise `GEMINI_API_KEY`
- * selects `gemini-api-key`; otherwise thin consumer default `oauth-personal`.
+ * Resolves which ACP auth method to use: the Antigravity login, unless `ANTIGRAVITY_ACP_AUTH_METHOD` names another one.
+ * `GEMINI_API_KEY` alone must not select the API key. OpenCode's own Google provider reads the same variable, so users
+ * would be billed for the key instead of using their Antigravity plan.
  */
 export function resolveAcpAuthMethod(env: NodeJS.ProcessEnv = process.env): AcpAuthMethodId {
   const override = env.ANTIGRAVITY_ACP_AUTH_METHOD?.trim()
   if (override && (KNOWN_AUTH_METHODS as readonly string[]).includes(override)) {
     return override as AcpAuthMethodId
   }
-  if (env.GEMINI_API_KEY?.trim()) return "gemini-api-key"
   return "oauth-personal"
 }
 
@@ -953,8 +952,7 @@ export class AcpProcess {
   /**
    * Explicit ACP authentication against the local `agy acp` server.
    * Uses the official `authenticate` method with `{ methodId }`:
-   * explicit `ANTIGRAVITY_ACP_AUTH_METHOD` wins, else `GEMINI_API_KEY`
-   * selects `gemini-api-key`, else thin consumer default `oauth-personal`.
+   * `ANTIGRAVITY_ACP_AUTH_METHOD` if set, else `oauth-personal`.
    * Benign already-authenticated errors resolve `undefined` so cached/env
    * auth keeps working seamlessly. Unknown servers resolve `undefined`.
    */

@@ -1731,8 +1731,7 @@ export class SessionBridgeManager {
         if (!claimedSpare && !reusedLiveProc) {
           await proc.initialize()
           if (this.disposed) throw new PluginDisposedError()
-          // Explicit ACP auth: gemini-api-key when GEMINI_API_KEY is set,
-          // else ANTIGRAVITY_ACP_AUTH_METHOD override, else oauth-personal.
+          // Explicit ACP auth: ANTIGRAVITY_ACP_AUTH_METHOD override, else oauth-personal.
           // Benign already-authenticated errors are ignored so cached/env auth works.
           try {
             await proc.authenticate()

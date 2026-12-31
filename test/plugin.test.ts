@@ -941,9 +941,10 @@ describe("History sanitizer & cross-model context handoff", () => {
     ).toBe(false)
   })
 
-  test("resolveAcpAuthMethod honors override, GEMINI_API_KEY, and oauth-personal default", () => {
+  test("resolveAcpAuthMethod uses the Antigravity login unless another method is set explicitly", () => {
     expect(resolveAcpAuthMethod({ ANTIGRAVITY_ACP_AUTH_METHOD: "agent-platform" } as any)).toBe("agent-platform")
-    expect(resolveAcpAuthMethod({ GEMINI_API_KEY: "key-123" } as any)).toBe("gemini-api-key")
+    expect(resolveAcpAuthMethod({ GEMINI_API_KEY: "key-123" } as any)).toBe("oauth-personal")
+    expect(buildAgySpawnEnv({ GEMINI_API_KEY: "key-123" } as any).GEMINI_API_KEY).toBeUndefined()
     expect(
       resolveAcpAuthMethod({
         ANTIGRAVITY_ACP_AUTH_METHOD: "gemini-api-key",
